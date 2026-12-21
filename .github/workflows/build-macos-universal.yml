@@ -1,0 +1,16 @@
+name: Signed macOS Universal preview
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  preview:
+    if: github.ref == 'refs/heads/dev'
+    uses: ./.github/workflows/release-macos.yml
+    with:
+      source-sha: ${{ github.sha }}
+      arch: universal
+      runner: macos-26

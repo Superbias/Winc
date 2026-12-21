@@ -7,7 +7,7 @@ on:
         required: true
         type: string
       arch:
-        description: arm64 or x64
+        description: arm64 or x64 for releases, universal for a standalone preview
         required: true
         type: string
       runner:
@@ -21,16 +21,16 @@ permissions:
 jobs:
   build:
     runs-on: ${{ inputs.runner }}
-    # The signing keys are secrets of the release environment: a job gets them only on a v* tag
-    # and after a maintainer approves the run. No deployment is recorded.
+    # Branch previews use their own protected environment, separate from tag-only release keys.
     environment:
-      name: release
+      name: ${{ inputs.arch == 'universal' && 'macos-preview' || 'release' }}
       deployment: false
-    timeout-minutes: 60
+    timeout-minutes: 100
     env:
       CARGO_INCREMENTAL: 0
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
       ARCH: ${{ inputs.arch }}
-      TARGET: ${{ inputs.arch == 'arm64' && 'aarch64-apple-darwin' || 'x86_64-apple-darwin' }}
+      TARGET: ${{ inputs.arch == 'universal' && 'universal' || inputs.arch == 'arm64' && 'aarch64-apple-darwin' || 'x86_64-apple-darwin' }}
     defaults:
       run:
         shell: bash
@@ -38,12 +38,15 @@ jobs:
       - uses: actions/checkout@v7
         with:
           ref: ${{ github.sha }}
+          persist-credentials: false
       - name: Validate architecture
-        run: '[[ "$ARCH" == arm64 || "$ARCH" == x64 ]]'
+        run: '[[ "$ARCH" == arm64 || "$ARCH" == x64 || "$ARCH" == universal ]]'
       - uses: ./.github/actions/build-setup
         with:
-          target: ${{ env.TARGET }}
+          target: ${{ inputs.arch == 'universal' && 'aarch64-apple-darwin' || env.TARGET }}
           source-sha: ${{ inputs.source-sha }}
+      - name: Test signing requirements
+        run: bash release/macos/test-signing.sh
       - name: Configure Apple signing
         env:
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
@@ -56,6 +59,7 @@ jobs:
           SIGN_AND_NOTARIZE_HELPER_URL: ${{ secrets.SIGN_AND_NOTARIZE_HELPER_URL }}
         run: bash release/macos/configure-signing.sh
       - name: Configure build
+        if: inputs.arch != 'universal'
         env:
           WINC_UPDATE_PRIVATE_KEY: ${{ secrets.WINC_UPDATE_PRIVATE_KEY }}
         run: |
@@ -64,18 +68,34 @@ jobs:
       # (WINC_REMOTE_SERVERS), and the app downloads the one an SSH host needs; the remote-servers
       # and windows-servers jobs build them once, and the server-assets job publishes them.
       - name: Download remote servers
+        if: inputs.arch != 'universal'
         uses: actions/download-artifact@v8
         with:
           pattern: remote-servers*
           merge-multiple: true
           path: target/remote-server
       - name: Record remote servers
+        if: inputs.arch != 'universal'
         run: node release/common/servers.mjs manifest --dir target/remote-server
       - name: Compile
         run: |
-          cargo build --release --locked --target "$TARGET" -p winc -p winc-pty
-          cargo xtask icons "target/$TARGET/release/bundle/icons"
+          targets=("$TARGET")
+          if [[ "$ARCH" == universal ]]; then
+            rustup target add x86_64-apple-darwin
+            targets=(aarch64-apple-darwin x86_64-apple-darwin)
+          fi
+          for target in "${targets[@]}"; do
+            cargo build --release --locked --target "$target" -p winc -p winc-pty
+          done
+          if [[ "$ARCH" != universal ]]; then
+            cargo xtask icons "target/$TARGET/release/bundle/icons"
+          fi
       - name: Bundle app
+        env:
+          APPLE_CERTIFICATE: ${{ env.SIGNING_MODE == 'apple' && secrets.APPLE_CERTIFICATE || '' }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ env.SIGNING_MODE == 'apple' && secrets.APPLE_CERTIFICATE_PASSWORD || '' }}
+          APPLE_ID: ${{ env.SIGNING_MODE == 'apple' && secrets.APPLE_ID || '' }}
+          APPLE_PASSWORD: ${{ env.SIGNING_MODE == 'apple' && secrets.APPLE_PASSWORD || '' }}
         # The external provider receives an ad-hoc app; local Apple signing is
         # completed here before either final container is assembled.
         run: |
@@ -94,9 +114,12 @@ jobs:
       - name: Create final DMG
         run: bash release/macos/package.sh dmg "$TARGET"
       - name: Sign and notarize DMG
-        if: env.SIGNING_MODE != 'adhoc'
         timeout-minutes: 20
         env:
+          APPLE_CERTIFICATE: ${{ env.SIGNING_MODE == 'apple' && secrets.APPLE_CERTIFICATE || '' }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ env.SIGNING_MODE == 'apple' && secrets.APPLE_CERTIFICATE_PASSWORD || '' }}
+          APPLE_ID: ${{ env.SIGNING_MODE == 'apple' && secrets.APPLE_ID || '' }}
+          APPLE_PASSWORD: ${{ env.SIGNING_MODE == 'apple' && secrets.APPLE_PASSWORD || '' }}
           SIGN_AND_NOTARIZE_SCRIPT_URL: ${{ secrets.SIGN_AND_NOTARIZE_SCRIPT_URL }}
           SIGN_AND_NOTARIZE_BASE_URL: ${{ secrets.SIGN_AND_NOTARIZE_BASE_URL }}
           SIGN_AND_NOTARIZE_API_TOKEN: ${{ secrets.SIGN_AND_NOTARIZE_API_TOKEN }}
@@ -105,15 +128,26 @@ jobs:
           SIGN_AND_NOTARIZE_HTTPS_PROXY: ${{ secrets.SIGN_AND_NOTARIZE_HTTPS_PROXY }}
         run: bash release/macos/package.sh sign-dmg "$TARGET"
       - name: Sign the update feed
+        if: inputs.arch != 'universal'
         env:
           WINC_UPDATE_PRIVATE_KEY: ${{ secrets.WINC_UPDATE_PRIVATE_KEY }}
         run: bash release/macos/package.sh appcast "$TARGET"
       - name: Verify DMG
         run: bash release/macos/package.sh verify "$TARGET"
       - name: Stage release assets
+        if: inputs.arch != 'universal'
         run: |
           node release/common/collect-assets.mjs --platform "macos-$ARCH" \
             --bundle "target/$TARGET/release/bundle" --out "$RUNNER_TEMP/release-assets"
+      - name: Stage signed universal preview
+        if: inputs.arch == 'universal'
+        run: |
+          out="$RUNNER_TEMP/release-assets"
+          mkdir -p "$out"
+          cp "target/$TARGET/release/bundle/dmg/Winc-$(node release/common/version.mjs)-macos-universal.dmg" "$out/"
+          cd "$out"
+          shasum -a 256 *.dmg > SHA256SUMS
+          echo "$GITHUB_SHA" > SOURCE_COMMIT
       - uses: actions/upload-artifact@v7
         with:
           name: release-assets-macos-${{ inputs.arch }}

@@ -20,8 +20,8 @@ subject="$(printf '%s' "$subject" | openssl x509 -noout -subject -nameopt sep_mu
 
 identity="$(printf '%s\n' "$subject" | sed -n 's/^ *CN=//p' | head -1)"
 team="$(printf '%s\n' "$subject" | sed -n 's/^ *OU=//p' | head -1)"
-if [[ -z "$identity" || -z "$team" ]]; then
-  echo "apple-signing-env: could not read CN/OU from certificate" >&2
+if [[ "$identity" != "Developer ID Application: "* || ! "$team" =~ ^[A-Z0-9]{10}$ ]]; then
+  echo "apple-signing-env: expected a Developer ID Application certificate and a valid team ID" >&2
   exit 1
 fi
 printf 'APPLE_SIGNING_IDENTITY=%s\nAPPLE_TEAM_ID=%s\n' "$identity" "$team"

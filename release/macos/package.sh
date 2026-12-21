@@ -3,13 +3,14 @@
 # is both the installer and the in-app update payload.
 set -euo pipefail
 phase="${1:?a packaging phase is required}"
-target="${2:?a Rust target triple is required}"
+target="${2:?a Rust target triple or universal is required}"
 script_dir="$(cd "$(dirname "$0")" && pwd)"
 root="$(cd "$script_dir/../.." && pwd)"
 cd "$root"
 case "$target" in
   aarch64-apple-darwin) arch=arm64; binary_arch=arm64 ;;
   x86_64-apple-darwin) arch=x64; binary_arch=x86_64 ;;
+  universal) arch=universal; binary_arch=universal ;;
   *) echo "unsupported macOS target: $target" >&2; exit 1 ;;
 esac
 version="$(node release/common/version.mjs)"
@@ -17,7 +18,8 @@ bundle="$root/target/$target/release/bundle"
 app="$bundle/macos/winc.app"
 release_stem="Winc-$version-macos-$arch"
 dmg="$bundle/dmg/$release_stem.dmg"
-mode="${SIGNING_MODE:-adhoc}"
+mode="${SIGNING_MODE:?macOS distribution requires a signing provider}"
+[[ "$mode" == apple || "$mode" == external ]] || { echo "unsupported signing mode: $mode" >&2; exit 1; }
 workdir=""
 keychain=""
 cleanup() {
@@ -63,9 +65,29 @@ sign_external() (
 
 case "$phase" in
   app)
-    cargo xtask app --target "$target" --no-build
+    base="$target"
+    if [[ "$target" == universal ]]; then
+      base=aarch64-apple-darwin
+      [[ -z "${WINC_UPDATE_CHANNELS:-}" ]] || fail "universal previews cannot use a single-architecture update feed"
+    fi
+    cargo xtask app --target "$base" --no-build
     mkdir -p "$bundle/macos"
-    mv "$bundle/winc.app" "$app"
+    [[ ! -e "$app" ]] || fail "stale app at $app"
+    mv "target/$base/release/bundle/winc.app" "$app"
+    if [[ "$target" == universal ]]; then
+      # Merge before signing. Both executables must run natively on either CPU.
+      for name in winc winc-pty; do
+        lipo -create "target/aarch64-apple-darwin/release/$name" \
+          "target/x86_64-apple-darwin/release/$name" -output "$app/Contents/MacOS/$name"
+        chmod 755 "$app/Contents/MacOS/$name"
+      done
+      if [[ "$mode" == external ]]; then
+        # Restore the temporary bundle signature expected by the signing service.
+        codesign --force --sign - "$app/Contents/MacOS/winc-pty"
+        codesign --force --sign - "$app"
+        codesign --verify --deep --strict "$app"
+      fi
+    fi
     if [[ "$mode" == apple ]]; then
       import_certificate
       # Sign Mach-O leaves before their containing XPCs, frameworks and app.
@@ -101,6 +123,7 @@ case "$phase" in
     ;;
   dmg)
     [[ -d "$app" ]] || fail "missing $app"
+    xcrun stapler validate "$app"
     mkdir -p "$bundle/dmg"
     cargo xtask dmg --app "$app" --output "$dmg"
     ;;

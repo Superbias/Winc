@@ -30,19 +30,14 @@ for name in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_ID APPLE_PASSWORD
   fi
 done
 if ((present == 0)); then
-  printf '%s\n' 'SIGNING_MODE=adhoc' 'APPLE_SIGNING_IDENTITY=-' >> "$GITHUB_ENV"
-  echo "::warning::No Apple signing provider configured; building an ad-hoc signed app."
-  exit 0
+  echo "::error::macOS distribution requires Developer ID signing and notarization. Configure an Apple signing provider in the GitHub environment (see release/README.md)."
+  exit 1
 fi
 if ((${#missing[@]} > 0)); then
   echo "::error::Apple signing is partly configured; missing ${missing[*]}."
   exit 1
 fi
 
-echo 'SIGNING_MODE=apple' >> "$GITHUB_ENV"
-for name in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_ID APPLE_PASSWORD; do
-  delimiter=__SIGNING__
-  while [[ "${!name:-}" == *"$delimiter"* ]]; do delimiter+=_; done
-  printf '%s<<%s\n%s\n%s\n' "$name" "$delimiter" "${!name:-}" "$delimiter" >> "$GITHUB_ENV"
-done
+# Keep the certificate and account credentials out of the compilation environment.
 bash "$script_dir/signing-identity.sh" >> "$GITHUB_ENV"
+echo 'SIGNING_MODE=apple' >> "$GITHUB_ENV"

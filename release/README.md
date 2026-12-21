@@ -17,6 +17,7 @@ of releasing it again. To retry a failed build, rerun the Release workflow on th
 | `.github/workflows/release.yml` | Entry point: prepare, the six platform builds, and the draft |
 | `.github/workflows/release-arch-repo.yml` | Stages the signed Arch repository after a stable release is published |
 | `.github/workflows/release-{prepare,macos,linux,windows}.yml` | Reusable jobs called by `release.yml` |
+| `.github/workflows/build-macos-universal.yml` | Manual signed preview for Intel and Apple silicon Macs |
 | `.github/actions/build-setup/` | Shared source check and toolchain setup; pins the release Rust version |
 | `release/macos/` | `package.sh` (app, dmg, appcast), `verify.sh`, and Apple signing setup |
 | `release/linux/` | `package.sh` (AppImage and deb), the glibc baseline (`baseline.*`), pinned packaging tools, desktop entry and AppRun |
@@ -43,6 +44,30 @@ Actions artifacts and does not create a Release. The builds sign the update feed
 needs that branch added to the `release` environment's deployment branches first. An existing
 version tag is not recreated; rerun the Release workflow on that tag to retry a failed build.
 
+## Signed macOS Universal preview
+
+For a standalone preview, use **Actions → Signed macOS Universal preview → Run workflow** on
+`dev`. This replaces the one-off `build/macos-markdown-preview-1` workflow. Re-running an old
+workflow run still uses its original code and cannot repair an already downloaded DMG.
+
+1. In **Settings → Environments**, create `macos-preview`, restrict deployments to the protected
+   `dev` branch and require maintainer approval. Keep the tag-only `release` environment separate.
+2. Add environment secrets for one of the two Apple providers below. For direct Apple signing,
+   set `APPLE_CERTIFICATE` to the base64-encoded Developer ID Application P12 including its private
+   key, `APPLE_CERTIFICATE_PASSWORD` to the export password if present, `APPLE_ID` to the account
+   email and `APPLE_PASSWORD` to an app-specific password. The workflow derives the team ID.
+   The alternative external provider needs all four required `SIGN_AND_NOTARIZE_*` secrets.
+3. Run the workflow and download `release-assets-macos-universal` from the successful run. It
+   contains the signed DMG, `SHA256SUMS` and `SOURCE_COMMIT`. No GitHub Release is published.
+
+The workflow merges the two architectures of both executables before signing. It checks the
+stapled tickets and Gatekeeper verdicts for the DMG and its enclosed app, starts both slices
+on a runner with Rosetta and runs a 300-frame Markdown preview test. This preview omits remote
+SSH servers and automatic updates, so it needs no Sparkle signing key.
+
+Local development with `cargo xtask app` or `cargo xtask dmg` still uses ad-hoc signing.
+Browser downloads of those local builds may be blocked by Gatekeeper.
+
 ## Signing configuration
 
 Apart from the update key, names are identical to DEEIX Chat. Store private values as **Secrets**
@@ -64,8 +89,8 @@ The four external signing Secrets already configured for Winc retain their origi
 meaning. A complete external provider takes priority over local Apple credentials, and a complete
 SignPath configuration takes priority over a local Windows PFX certificate (signing `winc.exe` and
 `winc-pty.exe` via the `winc-binaries` artifact configuration before packaging, then signing the
-NSIS and MSI installers via `winc-installers`). Partial provider configuration fails; with no Apple
-provider, packages are ad-hoc signed. Without a Windows signing provider, installers are unsigned.
+NSIS and MSI installers via `winc-installers`). Partial provider configuration fails. macOS
+distribution requires one complete Apple provider. Without a Windows signing provider, installers are unsigned.
 Updater signatures remain mandatory on every platform.
 
 `WINC_UPDATE_PRIVATE_KEY` is a **Sparkle seed** that signs every update package and appcast. Store
@@ -203,7 +228,7 @@ Once the repository is configured, install with `sudo pacman -Syu winc` and upda
 ## Verification and publication
 
 Before uploading, macOS checks both container contents, architectures, minimum system versions,
-signatures and notarization where configured. Linux checks the newest glibc symbol the programs
+signatures and notarization. Linux checks the newest glibc symbol the programs
 need, the AppImage for bundled Wayland libraries, inspects the deb, installs the rpm in clean
 containers, and installs the stable Arch packages in clean containers. Windows checks
 signatures and exercises NSIS/MSI installation and the update launcher using paths containing spaces.
