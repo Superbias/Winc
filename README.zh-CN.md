@@ -135,8 +135,6 @@ cargo run --release -- <路径>        # 打开文件或目录
 
 版本同步、签名配置和发布流程见[发布说明](release/README.md)。
 
-仅需测试 Mac 安装包时，可在 GitHub Actions 的 **macOS Universal preview** 中选择 `dev` 分支和 `adhoc-test`。此模式无需 Apple 开发者证书，生成的 DMG 仅供测试，首次打开可能被 macOS 拦截。默认的 `notarized` 模式仍要求签名和公证。
-
 ## 开发
 
 ```bash
