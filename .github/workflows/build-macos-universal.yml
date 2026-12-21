@@ -1,16 +1,68 @@
-name: Signed macOS Universal preview
+name: macOS Universal preview
 
 on:
   workflow_dispatch:
+    inputs:
+      signing:
+        description: "Signing mode (adhoc-test skips Apple notarization and may be blocked by macOS)"
+        type: choice
+        required: true
+        default: notarized
+        options: [notarized, adhoc-test]
 
 permissions:
   contents: read
 
 jobs:
   preview:
-    if: github.ref == 'refs/heads/dev'
+    if: github.ref == 'refs/heads/dev' && inputs.signing == 'notarized'
     uses: ./.github/workflows/release-macos.yml
     with:
       source-sha: ${{ github.sha }}
       arch: universal
       runner: macos-26
+
+  # Keep test builds outside the release environments and their signing secrets.
+  adhoc-test:
+    if: github.ref == 'refs/heads/dev' && inputs.signing == 'adhoc-test'
+    runs-on: macos-26
+    timeout-minutes: 100
+    env:
+      CARGO_INCREMENTAL: 0
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/build-setup
+        with:
+          target: aarch64-apple-darwin
+          source-sha: ${{ github.sha }}
+      - name: Test signing requirements
+        run: bash release/macos/test-signing.sh
+      - name: Build ad-hoc Universal app
+        run: |
+          echo "::warning::Testing only. This app has no Developer ID or Apple notarization. Gatekeeper may block it."
+          bash release/macos/build-universal.sh
+      - name: Package and verify test DMG
+        run: |
+          out="$RUNNER_TEMP/macos-test"
+          mkdir -p "$out"
+          version="$(node release/common/version.mjs)"
+          dmg="$out/Winc-$version-macos-universal-adhoc-test.dmg"
+          cargo xtask dmg --app "$PWD/target/universal/release/bundle/macos/winc.app" --output "$dmg"
+          bash release/macos/verify.sh --arch universal --adhoc-test "$dmg"
+          cd "$out"
+          shasum -a 256 *.dmg > SHA256SUMS
+          echo "$GITHUB_SHA" > SOURCE_COMMIT
+          echo "For testing only. Ad-hoc signed, no Apple notarization. Gatekeeper may block the app on first launch." | tee README.txt >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: macos-universal-adhoc-test
+          path: ${{ runner.temp }}/macos-test
+          compression-level: 0
+          if-no-files-found: error

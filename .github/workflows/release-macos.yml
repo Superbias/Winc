@@ -79,15 +79,10 @@ jobs:
         run: node release/common/servers.mjs manifest --dir target/remote-server
       - name: Compile
         run: |
-          targets=("$TARGET")
           if [[ "$ARCH" == universal ]]; then
-            rustup target add x86_64-apple-darwin
-            targets=(aarch64-apple-darwin x86_64-apple-darwin)
-          fi
-          for target in "${targets[@]}"; do
-            cargo build --release --locked --target "$target" -p winc -p winc-pty
-          done
-          if [[ "$ARCH" != universal ]]; then
+            bash release/macos/build-universal.sh
+          else
+            cargo build --release --locked --target "$TARGET" -p winc -p winc-pty
             cargo xtask icons "target/$TARGET/release/bundle/icons"
           fi
       - name: Bundle app

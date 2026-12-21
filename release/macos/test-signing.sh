@@ -31,4 +31,12 @@ grep -qx SIGNING_MODE=external "$tmp/env"
 
 reject "unsupported signing mode" env -i PATH="$PATH" SIGNING_MODE=adhoc bash package.sh verify universal
 reject "Developer ID team is required" env -i PATH="$PATH" bash verify.sh --arch universal preview.dmg
+
+# Only the explicit test flag plus a Universal test filename may omit the team.
+test_dmg="$tmp/Winc-test-macos-universal-adhoc-test.dmg"
+reject "Developer ID team is required" env -i PATH="$PATH" bash verify.sh --arch universal "$test_dmg"
+reject "require a universal preview" env -i PATH="$PATH" bash verify.sh --arch arm64 --adhoc-test "$test_dmg"
+reject "without a signing team" env -i PATH="$PATH" APPLE_TEAM_ID=EXAMPLE123 bash verify.sh --arch universal --adhoc-test "$test_dmg"
+reject "expected a labeled" env -i PATH="$PATH" bash verify.sh --arch universal --adhoc-test preview.dmg
+reject "$test_dmg does not exist" env -i PATH="$PATH" bash verify.sh --arch universal --adhoc-test "$test_dmg"
 echo "macOS signing gate tests passed"

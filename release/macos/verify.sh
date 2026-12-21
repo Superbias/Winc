@@ -2,22 +2,37 @@
 # Verify what a macOS release ships: the .app inside the final DMG. Run after the last
 # repackaging and before anything is uploaded.
 #
-# Both the image and the enclosed app must pass distribution checks, even for a preview.
-# Usage: verify.sh --arch <arm64|x86_64|universal> <file.dmg>...
+# Distribution checks are mandatory except for explicitly labeled Universal test images.
+# Usage: verify.sh --arch <arm64|x86_64|universal> [--adhoc-test] <file.dmg>...
 set -euo pipefail
 
 arch=""
+adhoc_test=false
 artifacts=()
 while (($# > 0)); do
   case "$1" in
     --arch) arch="${2:?--arch needs a value}"; shift 2 ;;
+    --adhoc-test) adhoc_test=true; shift ;;
     *) artifacts+=("$1"); shift ;;
   esac
 done
-[[ "$arch" == arm64 || "$arch" == x86_64 || "$arch" == universal ]] || { echo "usage: verify.sh --arch <arm64|x86_64|universal> <file.dmg>..." >&2; exit 2; }
+[[ "$arch" == arm64 || "$arch" == x86_64 || "$arch" == universal ]] || { echo "usage: verify.sh --arch <arm64|x86_64|universal> [--adhoc-test] <file.dmg>..." >&2; exit 2; }
 ((${#artifacts[@]} > 0)) || { echo "verify: no artifact given" >&2; exit 2; }
 
-: "${APPLE_TEAM_ID:?a Developer ID team is required for distribution}"
+if $adhoc_test; then
+  [[ "$arch" == universal && -z "${APPLE_TEAM_ID:-}" ]] || {
+    echo "ad-hoc tests require a universal preview without a signing team" >&2
+    exit 2
+  }
+  for artifact in "${artifacts[@]}"; do
+    [[ "$artifact" == *-macos-universal-adhoc-test.dmg ]] || {
+      echo "expected a labeled ad-hoc test DMG" >&2
+      exit 2
+    }
+  done
+else
+  : "${APPLE_TEAM_ID:?a Developer ID team is required for distribution}"
+fi
 
 mounts=()
 # ${a[@]+"${a[@]}"}: bash 3.2 (macOS, CI runners included) treats an empty
@@ -103,6 +118,10 @@ verify_app() {
       minos="$(vtool -arch "$slice" -show-build "$binary" | awk '$1 == "minos" || $1 == "version" { print $2; exit }')" || fail "cannot read the build version of $binary"
       [[ -n "$minos" ]] || fail "$binary ($slice) declares no minimum macOS"
       version_le "$minos" "$minimum" || fail "$binary ($slice) requires macOS $minos, but the app declares $minimum"
+      if $adhoc_test; then
+        codesign -dv --arch "$slice" "$binary" 2>&1 | grep -Fx 'Signature=adhoc' >/dev/null \
+          || fail "$binary ($slice) is missing its ad-hoc signature"
+      fi
       echo "  $(basename "$binary"): $slice, macOS $minos+"
     done
   done
@@ -126,15 +145,17 @@ verify_app() {
   done
 
   codesign --verify --deep --strict --verbose=2 "$app"
-  check_team "$app"
-  check_team "$app/Contents/MacOS/winc-pty"
-  # Hardened runtime loads the embedded Sparkle framework dynamically.
-  check_team "$app/Contents/Frameworks/Sparkle.framework"
-  while IFS= read -r -d '' nested; do
-    if file -b "$nested" | grep -q Mach-O; then check_team "$nested"; fi
-  done < <(find "$app/Contents/Frameworks" -type f -print0)
-  xcrun stapler validate "$app"
-  assess --type execute "$app"
+  if ! $adhoc_test; then
+    check_team "$app"
+    check_team "$app/Contents/MacOS/winc-pty"
+    # Hardened runtime loads the embedded Sparkle framework dynamically.
+    check_team "$app/Contents/Frameworks/Sparkle.framework"
+    while IFS= read -r -d '' nested; do
+      if file -b "$nested" | grep -q Mach-O; then check_team "$nested"; fi
+    done < <(find "$app/Contents/Frameworks" -type f -print0)
+    xcrun stapler validate "$app"
+    assess --type execute "$app"
+  fi
   if [[ "$arch" == universal ]]; then
     [[ "$minimum" == 11.0 && "$executable" == winc ]] || fail "unexpected preview deployment target or executable"
     [[ "$(plutil -extract CFBundleIdentifier raw -o - "$plist")" == com.deeix.winc ]] || fail "unexpected preview identifier"
@@ -155,9 +176,14 @@ for artifact in "${artifacts[@]}"; do
   echo "--- $artifact"
   case "$artifact" in
     *.dmg)
-      verify_dmg_signature "$artifact"
-      xcrun stapler validate "$artifact"
-      assess --type open --context context:primary-signature "$artifact"
+      if $adhoc_test; then
+        echo "Testing only: ad-hoc signature, no Apple notarization or Gatekeeper assessment."
+        hdiutil verify "$artifact"
+      else
+        verify_dmg_signature "$artifact"
+        xcrun stapler validate "$artifact"
+        assess --type open --context context:primary-signature "$artifact"
+      fi
       mount="$(mktemp -d)"
       mounts+=("$mount")
       hdiutil attach -nobrowse -noautoopen -readonly -quiet -mountpoint "$mount" "$artifact"

@@ -17,7 +17,7 @@ of releasing it again. To retry a failed build, rerun the Release workflow on th
 | `.github/workflows/release.yml` | Entry point: prepare, the six platform builds, and the draft |
 | `.github/workflows/release-arch-repo.yml` | Stages the signed Arch repository after a stable release is published |
 | `.github/workflows/release-{prepare,macos,linux,windows}.yml` | Reusable jobs called by `release.yml` |
-| `.github/workflows/build-macos-universal.yml` | Manual signed preview for Intel and Apple silicon Macs |
+| `.github/workflows/build-macos-universal.yml` | Manual notarized or ad-hoc test preview for Intel and Apple silicon Macs |
 | `.github/actions/build-setup/` | Shared source check and toolchain setup; pins the release Rust version |
 | `release/macos/` | `package.sh` (app, dmg, appcast), `verify.sh`, and Apple signing setup |
 | `release/linux/` | `package.sh` (AppImage and deb), the glibc baseline (`baseline.*`), pinned packaging tools, desktop entry and AppRun |
@@ -44,11 +44,24 @@ Actions artifacts and does not create a Release. The builds sign the update feed
 needs that branch added to the `release` environment's deployment branches first. An existing
 version tag is not recreated; rerun the Release workflow on that tag to retry a failed build.
 
-## Signed macOS Universal preview
+## macOS Universal preview
 
-For a standalone preview, use **Actions → Signed macOS Universal preview → Run workflow** on
-`dev`. This replaces the one-off `build/macos-markdown-preview-1` workflow. Re-running an old
-workflow run still uses its original code and cannot repair an already downloaded DMG.
+Choose **Actions → macOS Universal preview → Run workflow** on `dev`. Both modes check the
+architectures and signatures of the editor and terminal helper, launch both editor slices and
+run a 300-frame Markdown preview test. Each produces a DMG, `SHA256SUMS` and `SOURCE_COMMIT`
+as an Actions artifact. Neither creates a GitHub Release or includes automatic updates or remote SSH servers.
+
+### Ad-hoc test build
+
+Select **adhoc-test** to build without Apple credentials. The separate read-only job has no
+signing environment. Download `macos-universal-adhoc-test` from that run. The app uses an
+ad-hoc signature. Apple has not notarized it and Gatekeeper may block it on first launch.
+Use it only for testing. This option does not change signing requirements for distribution.
+
+### Notarized preview
+
+The default **notarized** mode checks stapled tickets and Gatekeeper verdicts for both the
+DMG and its enclosed app. Missing signing credentials stop the job before compilation.
 
 1. In **Settings → Environments**, create `macos-preview`, restrict deployments to the protected
    `dev` branch and require maintainer approval. Keep the tag-only `release` environment separate.
@@ -59,11 +72,6 @@ workflow run still uses its original code and cannot repair an already downloade
    The alternative external provider needs all four required `SIGN_AND_NOTARIZE_*` secrets.
 3. Run the workflow and download `release-assets-macos-universal` from the successful run. It
    contains the signed DMG, `SHA256SUMS` and `SOURCE_COMMIT`. No GitHub Release is published.
-
-The workflow merges the two architectures of both executables before signing. It checks the
-stapled tickets and Gatekeeper verdicts for the DMG and its enclosed app, starts both slices
-on a runner with Rosetta and runs a 300-frame Markdown preview test. This preview omits remote
-SSH servers and automatic updates, so it needs no Sparkle signing key.
 
 Local development with `cargo xtask app` or `cargo xtask dmg` still uses ad-hoc signing.
 Browser downloads of those local builds may be blocked by Gatekeeper.

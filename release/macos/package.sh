@@ -65,28 +65,13 @@ sign_external() (
 
 case "$phase" in
   app)
-    base="$target"
     if [[ "$target" == universal ]]; then
-      base=aarch64-apple-darwin
-      [[ -z "${WINC_UPDATE_CHANNELS:-}" ]] || fail "universal previews cannot use a single-architecture update feed"
-    fi
-    cargo xtask app --target "$base" --no-build
-    mkdir -p "$bundle/macos"
-    [[ ! -e "$app" ]] || fail "stale app at $app"
-    mv "target/$base/release/bundle/winc.app" "$app"
-    if [[ "$target" == universal ]]; then
-      # Merge before signing. Both executables must run natively on either CPU.
-      for name in winc winc-pty; do
-        lipo -create "target/aarch64-apple-darwin/release/$name" \
-          "target/x86_64-apple-darwin/release/$name" -output "$app/Contents/MacOS/$name"
-        chmod 755 "$app/Contents/MacOS/$name"
-      done
-      if [[ "$mode" == external ]]; then
-        # Restore the temporary bundle signature expected by the signing service.
-        codesign --force --sign - "$app/Contents/MacOS/winc-pty"
-        codesign --force --sign - "$app"
-        codesign --verify --deep --strict "$app"
-      fi
+      # build-universal.sh has already merged and sealed the app.
+      [[ -d "$app" ]] || fail "missing universal app at $app"
+    else
+      cargo xtask app --target "$target" --no-build
+      mkdir -p "$bundle/macos"
+      mv "$bundle/winc.app" "$app"
     fi
     if [[ "$mode" == apple ]]; then
       import_certificate
