@@ -1,0 +1,95 @@
+name: Winc 0.3.798 Markdown Preview 2
+
+on:
+  push:
+    branches: [codex/build-macos-markdown-preview-2]
+
+permissions:
+  contents: read
+
+env:
+  SOURCE: 8c7becd9ebe762adb16dc1e66b5393159075db5e
+  TAG: v0.3.798-markdown-preview.2
+  IMAGE: Winc-0.3.798-markdown-preview.2-macos-universal.dmg
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 100
+    env:
+      CARGO_INCREMENTAL: "0"
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify source matches the release commit
+        run: |
+          test "$(git rev-parse HEAD^)" = "$SOURCE"
+          git diff --exit-code "$SOURCE" HEAD -- . ':(exclude).github/workflows/build-macos-markdown-preview-2.yml'
+          test "$(cat VERSION)" = "0.3.798"
+      - uses: ./.github/actions/build-setup
+        with:
+          target: aarch64-apple-darwin
+          source-sha: ${{ github.sha }}
+      - name: Check signing rules
+        run: bash release/macos/test-signing.sh
+      - name: Compile Intel and Apple silicon binaries
+        run: bash release/macos/build-universal.sh
+      - name: Verify universal DMG and run Markdown preview tests
+        run: |
+          dmg="$RUNNER_TEMP/Winc-0.3.798-macos-universal-adhoc-test.dmg"
+          cargo xtask dmg --app "$PWD/target/universal/release/bundle/macos/winc.app" --output "$dmg"
+          bash release/macos/verify.sh --arch universal --adhoc-test "$dmg"
+          mkdir release-out
+          mv "$dmg" "release-out/$IMAGE"
+          cd release-out
+          shasum -a 256 "$IMAGE" | tee SHA256SUMS
+      - uses: actions/upload-artifact@v7
+        with:
+          name: winc-markdown-preview-2-macos-universal
+          path: release-out/
+          if-no-files-found: error
+          compression-level: 0
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: winc-markdown-preview-2-macos-universal
+      - name: Publish GitHub prerelease
+        shell: bash
+        env:
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/$GH_REPO/commits/dev" --jq .sha)" = "$SOURCE"
+          test "$(sha256sum "$IMAGE")" = "$(cat SHA256SUMS)"
+          digest="$(cut -d ' ' -f1 SHA256SUMS)"
+          cat > notes.md <<EOF_NOTES
+          Preview build of the long Markdown preview improvements for macOS.
+
+          - Winc lays out visible blocks first and finishes off-screen blocks over later frames.
+          - Text selections stay stable as earlier blocks finish layout. Copy and find wait for the full preview when needed.
+
+          ## macOS Universal
+
+          One DMG for Apple silicon and Intel Macs running macOS 11 or later. This release updates the packaging workflow and keeps the editor code from Preview 1. The app reports version 0.3.798.
+
+          Both architectures passed launch checks on a macOS 26 runner. The Markdown preview completed a 300-frame scrolling test. Auto-update and remote SSH development are unavailable in this preview.
+
+          DMG SHA-256: \`$digest\`
+
+          [Build and verification]($GITHUB_SERVER_URL/$GH_REPO/actions/runs/$GITHUB_RUN_ID)
+          EOF_NOTES
+          gh release create "$TAG" "$IMAGE" SHA256SUMS --target "$SOURCE" --prerelease --latest=false \
+            --title "Winc 0.3.798 Markdown Preview 2" --notes-file notes.md
