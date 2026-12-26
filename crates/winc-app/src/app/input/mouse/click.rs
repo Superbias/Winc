@@ -687,6 +687,12 @@ impl App {
                     };
                 }
             }
+            // 复选框单独命中：每次按下只切换勾选，并断开与前后按下的连击计数，连击不会变成分支行的
+            // 双击签出。
+            Target::Log(target @ crate::app::git::log::LogTarget::CheckBranch(_)) => {
+                self.press_log(target);
+                self.pointer.last_click = None;
+            }
             // 切换收藏后列表会重新排序，同一处可能换成别的分支行：连击只执行第一下，其后的按下
             // 算第三击，不签出也不误触指针下的分支。
             Target::Log(target @ crate::app::git::log::LogTarget::StarBranch(_)) => {

@@ -168,6 +168,8 @@ pub enum LogTarget {
     BranchRow(usize),
     /// 分支面板第几行左侧的收藏星标按钮（切换收藏状态）。
     StarBranch(usize),
+    /// 分支面板第几行左侧的勾选框（切换该分支是否出现在日志的分支筛选中）。
+    CheckBranch(usize),
     /// 列表标题栏的「清除筛选」：只清除提交列表的筛选条件，不影响分支、标签搜索。
     ClearFilters,
     /// 列表与详情之间的分隔线：左右拖动改变详情一栏的宽度，双击恢复默认宽度。
@@ -254,8 +256,17 @@ pub enum LogConfirmed {
     ///
     /// 参数是完整的提交号。
     Detach(String),
-    /// 将提交拣选到当前分支。
-    CherryPick { oid: String, merge: bool },
+    /// 将提交拣选到目标仓库当前检出的本地分支。
+    ///
+    /// `root` 是提交所属的仓库，`branch` 和 `head` 是准备确认时读到的目标分支与 `HEAD` 提交号，
+    /// 写入前会再次核验两者没有变化。
+    CherryPick {
+        root: PathBuf,
+        oid: String,
+        branch: String,
+        head: String,
+        merge: bool,
+    },
     /// 签出一个标签指向的提交，进入分离的 `HEAD`；参数是标签名。
     CheckoutTag(String),
     /// 将当前分支硬重置到该提交。
@@ -290,6 +301,13 @@ fn local_branch(commit: &Commit) -> Option<String> {
 /// 返回文件历史标签的标题。
 pub(crate) fn history_title(path: &Path) -> String {
     t!("git-history-title", name = winc_editor::display_name(path))
+}
+
+/// 单条提交拣选的准备结果：目标分支、`HEAD` 提交号以及是否为合并提交。
+struct CherryPickTarget {
+    branch: String,
+    head: String,
+    merge: bool,
 }
 
 /// 后台返回的结果。
@@ -339,6 +357,12 @@ enum Loaded {
     Patch {
         oid: String,
         result: Result<String, String>,
+    },
+    /// 单条提交拣选前读到的目标仓库状态。
+    CherryPick {
+        root: PathBuf,
+        oid: String,
+        result: Result<CherryPickTarget, String>,
     },
     /// 包含一个提交的分支（[`Git::containing_branches`]）。
     Branches {
@@ -880,16 +904,11 @@ impl App {
                 }
             }
             LogTarget::CherryPick => {
-                if self.git.branch.running.is_none()
-                    && let Some(oid) = self
-                        .log_view()
-                        .filter(|v| {
-                            v.selected
-                                .and_then(|i| v.commits.get(i))
-                                .is_some_and(|c| !c.is_head())
-                        })
-                        .and_then(|v| v.selected_oid())
-                        .map(str::to_owned)
+                if let Some(oid) = self
+                    .log_view()
+                    .and_then(|v| v.selected_oid())
+                    .map(str::to_owned)
+                    && self.log_single_pickable(&oid)
                 {
                     self.run_log_commit_command(MenuCommand::LogCherryPick, &oid, true);
                 }
@@ -922,6 +941,7 @@ impl App {
                     self.toggle_favorite_branch(index);
                 }
             }
+            LogTarget::CheckBranch(i) => self.toggle_log_branch_check(i),
             LogTarget::ClearFilters => {
                 self.git.log.filter.set_text("");
                 self.change_log_query(|q| {

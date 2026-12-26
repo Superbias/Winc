@@ -227,6 +227,22 @@ impl App {
                     }
                     Err(e) => self.notify(NoticeKind::Error, t!("git-log-patch-failed", error = e)),
                 },
+                Loaded::CherryPick { root, oid, result } => {
+                    // 准备期间换了仓库：迟到的结果不再继续，避免用当前仓库跟踪旧仓库的拣选。
+                    if self.git.root.as_deref() != Some(root.as_path()) {
+                        continue;
+                    }
+                    match result {
+                        Ok(target) => self.confirm_log(LogConfirmed::CherryPick {
+                            root,
+                            oid,
+                            branch: target.branch,
+                            head: target.head,
+                            merge: target.merge,
+                        }),
+                        Err(error) => self.notify(NoticeKind::Warning, error),
+                    }
+                }
                 Loaded::Branches {
                     doc,
                     generation,

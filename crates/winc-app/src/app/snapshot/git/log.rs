@@ -844,3 +844,654 @@ fn log_image_diff_keeps_the_old_preview_when_the_new_image_is_corrupt() {
     assert!(view.editable_path(0).is_none() && view.editable_path(1).is_none());
     let _ = fs::remove_dir_all(&root);
 }
+
+/// 在测试仓库中运行 `git` 并返回去掉首尾空白的标准输出，失败时 panic。
+fn git_stdout(root: &Path, args: &[&str]) -> String {
+    let out = Command::new(git_program())
+        .arg("-C")
+        .arg(root)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git {args:?} failed");
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+/// 分支面板中引用名为 `reference` 的各行下标（收藏区和正常分组会各有一行）。
+fn branch_rows_for_ref(app: &App, reference: &str) -> Vec<usize> {
+    let rows = app.log_branch_rows();
+    (0..rows.len())
+        .filter(|&i| app.log_reference(&rows[i]).as_deref() == Some(reference))
+        .collect()
+}
+
+/// 分支面板第 `row` 行勾选框的中心点。
+fn check_point(app: &App, row: usize) -> (f32, f32) {
+    let (rect, _) = app
+        .hits
+        .log
+        .iter()
+        .find(|(_, t)| *t == crate::app::git::log::LogTarget::CheckBranch(row))
+        .copied()
+        .unwrap_or_else(|| panic!("missing checkbox hit for branch row {row}"));
+    (rect.x + rect.w / 2.0, rect.y + rect.h / 2.0)
+}
+
+/// 分支面板直接勾选本地与远端分支：收藏区和正常分组同状态，公共祖先只列一次；取消最后一个
+/// 显式勾选恢复全部分支。勾选框的连击不会触发分支签出。
+#[test]
+fn branch_checkboxes_mix_local_and_remote_without_checking_out() {
+    use crate::app::git::log::LogTarget;
+    use winc_editor::git::BranchScope;
+
+    let Some((mut app, root)) = history_app("git-log-branch-checkboxes", 10, false) else {
+        return;
+    };
+    std::fs::write(root.join("main-only.txt"), "main\n").unwrap();
+    git_in(&root, &["add", "main-only.txt"]);
+    git_in(&root, &["commit", "-q", "-m", "主分支独有提交"]);
+    app.git_refresh();
+    assert!(show_all_log(&mut app));
+    paint(&mut app);
+    let original_head = git_stdout(&root, &["rev-parse", "--abbrev-ref", "HEAD"]);
+    assert_eq!(original_head, "main");
+
+    let dev_index = app
+        .git
+        .branches
+        .iter()
+        .position(|b| !b.remote && b.name == "dev")
+        .unwrap();
+    app.toggle_favorite_branch(dev_index);
+    paint(&mut app);
+    let dev_rows = branch_rows_for_ref(&app, "refs/heads/dev");
+    assert_eq!(dev_rows.len(), 2, "收藏区和正常分组应各列出 dev 一行");
+    // 远程分支一组默认收起，点开分组标题。
+    let remotes_row = (0..app.log_branch_rows().len())
+        .find(|&i| {
+            matches!(
+                app.log_branch_rows()[i],
+                crate::app::git::log::BranchRow::Remotes { .. }
+            )
+        })
+        .unwrap();
+    let (remotes_band, _) = *app
+        .hits
+        .log
+        .iter()
+        .find(|(_, t)| *t == LogTarget::BranchRow(remotes_row))
+        .unwrap();
+    click(
+        &mut app,
+        (remotes_band.x + 40.0, remotes_band.y + remotes_band.h / 2.0),
+    );
+    paint(&mut app);
+    let remote_rows = branch_rows_for_ref(&app, "refs/remotes/origin/main");
+    assert_eq!(remote_rows.len(), 1);
+
+    let dev_point = check_point(&app, dev_rows[0]);
+    click(&mut app, dev_point);
+    paint(&mut app);
+    {
+        let view = app.log_view().unwrap();
+        assert_eq!(view.query.branches, ["refs/heads/dev"]);
+        assert_eq!(view.query.branch_scope, BranchScope::All);
+        let rows = app.log_branch_rows();
+        assert!(
+            dev_rows
+                .iter()
+                .all(|&i| app.log_reference_matches(&rows[i], "refs/heads/dev")),
+            "收藏区和正常分组的同一分支应同为选中状态"
+        );
+    }
+    assert_eq!(
+        git_stdout(&root, &["rev-parse", "--abbrev-ref", "HEAD"]),
+        original_head,
+        "勾选分支不应签出"
+    );
+
+    let remote_row = remote_rows[0];
+    let remote_point = check_point(&app, remote_row);
+    click(&mut app, remote_point);
+    paint(&mut app);
+    {
+        let view = app.log_view().unwrap();
+        assert_eq!(
+            view.query.branches,
+            ["refs/heads/dev", "refs/remotes/origin/main"]
+        );
+        let subjects: Vec<&str> = view.commits.iter().map(|c| c.subject.as_str()).collect();
+        assert!(subjects.contains(&"配置：加入调试开关"));
+        assert!(
+            subjects
+                .iter()
+                .any(|s| s.starts_with("登录：失败三次后锁定"))
+        );
+        assert!(!subjects.contains(&"主分支独有提交"));
+        assert_eq!(
+            subjects
+                .iter()
+                .filter(|s| **s == "配置：读取用户目录下的配置文件")
+                .count(),
+            1,
+            "多个分支共有的祖先提交应只出现一次"
+        );
+        assert_eq!(
+            subjects
+                .iter()
+                .filter(|s| **s == "合并分支 feature/login")
+                .count(),
+            1,
+            "合并在选取的多个分支中只列一次"
+        );
+    }
+
+    // 连击勾选框只切换勾选，不会落到分支行的双击签出上。
+    let dev_point = check_point(&app, dev_rows[0]);
+    click(&mut app, dev_point);
+    click(&mut app, dev_point);
+    paint(&mut app);
+    assert_eq!(
+        git_stdout(&root, &["rev-parse", "--abbrev-ref", "HEAD"]),
+        original_head
+    );
+    let mut branches = app.log_view().unwrap().query.branches.clone();
+    assert_eq!(
+        branches.len(),
+        2,
+        "连击两次应切回原有两个分支：{branches:?}"
+    );
+    assert!(branches.contains(&"refs/heads/dev".to_owned()));
+    assert!(branches.contains(&"refs/remotes/origin/main".to_owned()));
+
+    // 取消最后一个显式勾选：回到「全部」查询，主分支最新提交重新出现。
+    for (row, reference) in [
+        (dev_rows[0], "refs/heads/dev"),
+        (remote_rows[0], "refs/remotes/origin/main"),
+    ] {
+        if !branches.iter().any(|b| b == reference) {
+            continue;
+        }
+        paint(&mut app);
+        let point = check_point(&app, row);
+        click(&mut app, point);
+        branches = app.log_view().unwrap().query.branches.clone();
+    }
+    assert!(
+        branches.is_empty(),
+        "取消全部勾选后 branches 应为空：{branches:?}"
+    );
+    let view = app.log_view().unwrap();
+    assert_eq!(view.query.branch_scope, BranchScope::All);
+    assert!(view.commits.iter().any(|c| c.subject == "主分支独有提交"));
+    assert!(
+        app.hits
+            .log
+            .iter()
+            .filter(|(_, t)| matches!(t, LogTarget::CheckBranch(_)))
+            .count()
+            >= 2
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// 行历史里勾选分支沿用单分支约束：勾另一个分支替换当前选择，再勾一次回到默认 HEAD。
+#[test]
+fn branch_checkboxes_keep_line_history_single_branch() {
+    let Some((mut app, root)) = history_app("git-log-line-checkbox", 10, false) else {
+        return;
+    };
+    app.run_action(Action::GitShowLog);
+    paint(&mut app);
+    app.git_file_history(&root.join("src/login.rs"));
+    paint(&mut app);
+    app.change_log_query(|q| q.lines = Some((1, 1)));
+    paint(&mut app);
+    assert!(app.log_line_history());
+    let dev_row = branch_rows_for_ref(&app, "refs/heads/dev")[0];
+    let main_row = branch_rows_for_ref(&app, "refs/heads/main")[0];
+    paint(&mut app);
+    let dev_point = check_point(&app, dev_row);
+    click(&mut app, dev_point);
+    paint(&mut app);
+    assert_eq!(app.log_view().unwrap().query.branches, ["refs/heads/dev"]);
+    let main_point = check_point(&app, main_row);
+    click(&mut app, main_point);
+    paint(&mut app);
+    assert_eq!(app.log_view().unwrap().query.branches, ["refs/heads/main"]);
+    let main_point = check_point(&app, main_row);
+    click(&mut app, main_point);
+    paint(&mut app);
+    assert!(app.log_view().unwrap().query.branches.is_empty());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// 筛选另一个分支时从右键拣选单条提交：目标取实际检出的本地分支「main」，写入后保留筛选并
+/// 刷新 HEAD；成功后再确认分支已变化的情况会被拒绝。
+#[test]
+fn single_cherry_pick_targets_checked_out_branch_and_keeps_filter() {
+    use crate::app::git::log::LogConfirmed;
+    use winc_editor::git::BranchScope;
+
+    let Some((mut app, root)) = git_app("git-log-cherry-single", false) else {
+        return;
+    };
+    git_in(&root, &["switch", "-q", "-c", "side"]);
+    std::fs::write(root.join("side.txt"), "side\n").unwrap();
+    git_in(&root, &["add", "side.txt"]);
+    git_in(&root, &["commit", "-q", "-m", "side change"]);
+    let side_oid = git_stdout(&root, &["rev-parse", "HEAD"]);
+    git_in(&root, &["switch", "-q", "main"]);
+    let main_before = git_stdout(&root, &["rev-parse", "HEAD"]);
+    app.git_refresh();
+    assert!(show_all_log(&mut app));
+    app.change_log_query(|q| {
+        q.branches = vec!["refs/heads/side".to_owned()];
+        q.branch_scope = BranchScope::All;
+    });
+    paint(&mut app);
+    let view = app.log_view().unwrap();
+    assert!(
+        view.commits.iter().any(|c| c.subject == "side change"),
+        "日志应已按 side 筛选读取"
+    );
+    assert_eq!(view.query.branches, ["refs/heads/side"]);
+
+    app.open_context_menu(MenuTarget::LogCommit(side_oid.clone()), (0.0, 0.0));
+    assert!(
+        menu_commands(&app).contains(&(MenuCommand::LogCherryPick, true)),
+        "筛选其他分支时提交应可单条拣选"
+    );
+    app.run_menu_command(MenuCommand::LogCherryPick);
+
+    let main_after = git_stdout(&root, &["rev-parse", "HEAD"]);
+    assert_ne!(main_after, main_before, "拣选应推进目标分支 HEAD");
+    assert_eq!(
+        git_stdout(&root, &["log", "-1", "--format=%s", "main"]),
+        "side change"
+    );
+    assert_eq!(
+        git_stdout(&root, &["rev-parse", "refs/heads/side"]),
+        side_oid,
+        "源分支不应移动"
+    );
+    assert_eq!(
+        git_stdout(&root, &["rev-parse", "--abbrev-ref", "HEAD"]),
+        "main"
+    );
+    let view = app.log_view().unwrap();
+    assert_eq!(view.query.branches, ["refs/heads/side"]);
+    assert!(
+        view.commits.iter().any(|c| c.subject == "side change"),
+        "成功后提交树应刷新并保留筛选"
+    );
+    assert_eq!(
+        app.git.status.as_ref().and_then(|s| s.oid.as_deref()),
+        Some(main_after.as_str())
+    );
+
+    // 另选一条尚未应用到 main 的提交：若分支/HEAD 核验缺失，它会被真正拣选进来，而不是因
+    // 重复应用同一提交得到空补丁错误而误判测试通过。
+    git_in(&root, &["switch", "-q", "side"]);
+    std::fs::write(root.join("side2.txt"), "side second\n").unwrap();
+    git_in(&root, &["add", "side2.txt"]);
+    git_in(&root, &["commit", "-q", "-m", "side second"]);
+    let unpicked = git_stdout(&root, &["rev-parse", "HEAD"]);
+    git_in(&root, &["switch", "-q", "main"]);
+
+    // 确认后 HEAD 已经移动：写入前核验最新值，拒绝并保留原样。
+    let stale_head = main_after.clone();
+    std::fs::write(root.join("moved.txt"), "moved\n").unwrap();
+    git_in(&root, &["add", "moved.txt"]);
+    git_in(&root, &["commit", "-q", "-m", "main moved"]);
+    let moved = git_stdout(&root, &["rev-parse", "HEAD"]);
+    app.notices.clear();
+    app.run_log_confirmed(LogConfirmed::CherryPick {
+        root: root.clone(),
+        oid: unpicked.clone(),
+        branch: "main".to_owned(),
+        head: stale_head,
+        merge: false,
+    });
+    assert_eq!(
+        git_stdout(&root, &["rev-parse", "HEAD"]),
+        moved,
+        "HEAD 变化时应拒绝写入"
+    );
+    assert_eq!(
+        git_stdout(&root, &["log", "-1", "--format=%s", "main"]),
+        "main moved"
+    );
+    let said = app.notices.text().map(str::to_owned).unwrap_or_default();
+    let moved_hint = winc_i18n::t!("git-log-cherry-pick-moved");
+    assert!(
+        said.contains(moved_hint),
+        "应说明目标分支或 HEAD 已变化：{said}"
+    );
+
+    // 确认后分支已切换（HEAD 提交号不变）：同样拒绝。
+    git_in(&root, &["switch", "-q", "-c", "other"]);
+    app.notices.clear();
+    app.run_log_confirmed(LogConfirmed::CherryPick {
+        root: root.clone(),
+        oid: unpicked,
+        branch: "main".to_owned(),
+        head: moved.clone(),
+        merge: false,
+    });
+    assert_eq!(
+        git_stdout(&root, &["rev-parse", "HEAD"]),
+        moved,
+        "分支变化时应拒绝写入"
+    );
+    assert_eq!(
+        git_stdout(&root, &["log", "-1", "--format=%s", "other"]),
+        "main moved"
+    );
+    assert_eq!(git_stdout(&root, &["rev-parse", "refs/heads/main"]), moved);
+    let said = app.notices.text().map(str::to_owned).unwrap_or_default();
+    assert!(
+        said.contains(moved_hint),
+        "应说明目标分支或 HEAD 已变化：{said}"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// 分离 HEAD、正在进行的其他操作和读不出的状态在拣选前被拒绝并给出本地化原因。
+#[test]
+fn single_cherry_pick_rejects_detached_and_in_progress_states() {
+    let Some((mut app, root)) = git_app("git-log-cherry-states", false) else {
+        return;
+    };
+    git_in(&root, &["switch", "-q", "-c", "side"]);
+    std::fs::write(root.join("side.txt"), "side\n").unwrap();
+    git_in(&root, &["add", "side.txt"]);
+    git_in(&root, &["commit", "-q", "-m", "side change"]);
+    let side_oid = git_stdout(&root, &["rev-parse", "HEAD"]);
+    git_in(&root, &["switch", "-q", "main"]);
+
+    // 分离 HEAD。
+    git_in(&root, &["switch", "-q", "--detach"]);
+    let detached = git_stdout(&root, &["rev-parse", "HEAD"]);
+    app.git_refresh();
+    app.notices.clear();
+    app.request_log_cherry_pick(root.clone(), side_oid.clone());
+    let said = app.notices.text().map(str::to_owned).unwrap_or_default();
+    let detached_hint = winc_i18n::t!("git-log-cherry-pick-detached");
+    assert!(said.contains(detached_hint), "分离 HEAD 应被拒绝：{said}");
+    assert_eq!(git_stdout(&root, &["rev-parse", "HEAD"]), detached);
+
+    // 回来以后制造一个进行中的合并（冲突停下来）。
+    git_in(&root, &["switch", "-q", "main"]);
+    std::fs::write(root.join("side.txt"), "main\n").unwrap();
+    git_in(&root, &["add", "side.txt"]);
+    git_in(&root, &["commit", "-q", "-m", "main edit"]);
+    let out = Command::new(git_program())
+        .arg("-C")
+        .arg(&root)
+        .args(["merge", "-q", "--no-commit", "--no-ff", "side"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "合并应冲突并停下");
+    let head = git_stdout(&root, &["rev-parse", "HEAD"]);
+    app.notices.clear();
+    app.request_log_cherry_pick(root.clone(), side_oid);
+    let said = app.notices.text().map(str::to_owned).unwrap_or_default();
+    let busy_hint = winc_i18n::t!(
+        "git-log-cherry-pick-operation",
+        operation = winc_editor::git::Operation::Merge.label()
+    );
+    assert!(
+        said.contains(busy_hint.as_str()),
+        "合并进行中应被拒绝：{said}"
+    );
+    assert_eq!(git_stdout(&root, &["rev-parse", "HEAD"]), head);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// 拣选冲突时显示 Git 错误并保留拣选状态，可以再用应用内中止恢复。
+#[test]
+fn single_cherry_pick_conflict_keeps_state_for_abort() {
+    use winc_editor::git::Operation;
+
+    let Some((mut app, root)) = git_app("git-log-cherry-conflict", false) else {
+        return;
+    };
+    std::fs::write(root.join("shared.txt"), "base\n").unwrap();
+    git_in(&root, &["add", "shared.txt"]);
+    git_in(&root, &["commit", "-q", "-m", "base shared"]);
+    git_in(&root, &["switch", "-q", "-c", "side"]);
+    std::fs::write(root.join("shared.txt"), "side\n").unwrap();
+    git_in(&root, &["add", "shared.txt"]);
+    git_in(&root, &["commit", "-q", "-m", "side edit"]);
+    let side_oid = git_stdout(&root, &["rev-parse", "HEAD"]);
+    git_in(&root, &["switch", "-q", "main"]);
+    std::fs::write(root.join("shared.txt"), "main\n").unwrap();
+    git_in(&root, &["add", "shared.txt"]);
+    git_in(&root, &["commit", "-q", "-m", "main edit"]);
+    let main_before = git_stdout(&root, &["rev-parse", "HEAD"]);
+    let status_before = git_stdout(&root, &["status", "--porcelain"]);
+    app.git_refresh();
+
+    app.notices.clear();
+    app.request_log_cherry_pick(root.clone(), side_oid);
+    app.git_refresh();
+    assert!(!app.notices.is_empty(), "冲突应显示 Git 的错误提示");
+    assert_eq!(
+        app.git.status.as_ref().and_then(|s| s.operation),
+        Some(Operation::CherryPick),
+        "冲突后应保留拣选状态"
+    );
+    assert_eq!(git_stdout(&root, &["rev-parse", "HEAD"]), main_before);
+    assert!(
+        git_stdout(&root, &["status", "--porcelain"])
+            .lines()
+            .any(|line| line.contains("shared.txt"))
+    );
+
+    app.run_branch_command(MenuCommand::GitAbort);
+    app.git_refresh();
+    assert_eq!(app.git.status.as_ref().and_then(|s| s.operation), None);
+    assert_eq!(git_stdout(&root, &["rev-parse", "HEAD"]), main_before);
+    assert_eq!(
+        git_stdout(&root, &["status", "--porcelain"]),
+        status_before,
+        "中止后应恢复拣选前的工作区状态"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// 按路径筛选会改写父提交列表：真实合并提交在列表里可能没有父提交，拣选仍按第一父提交应用。
+#[test]
+fn single_cherry_pick_detects_merge_commit_beyond_rewritten_parents() {
+    use winc_editor::git::BranchScope;
+
+    let Some((mut app, root)) = git_app("git-log-cherry-merge", false) else {
+        return;
+    };
+    git_in(&root, &["switch", "-q", "-c", "side"]);
+    std::fs::write(root.join("side.txt"), "side\n").unwrap();
+    git_in(&root, &["add", "side.txt"]);
+    git_in(&root, &["commit", "-q", "-m", "side change"]);
+    git_in(&root, &["switch", "-q", "main"]);
+    std::fs::write(root.join("main.txt"), "main\n").unwrap();
+    git_in(&root, &["add", "main.txt"]);
+    git_in(&root, &["commit", "-q", "-m", "main change"]);
+    git_in(&root, &["merge", "-q", "--no-ff", "--no-commit", "side"]);
+    std::fs::write(root.join("merged.txt"), "merged\n").unwrap();
+    git_in(&root, &["add", "merged.txt"]);
+    git_in(&root, &["commit", "-q", "-m", "merge adds file"]);
+    let merge_oid = git_stdout(&root, &["rev-parse", "HEAD"]);
+    let first_parent = git_stdout(&root, &["rev-parse", "HEAD^1"]);
+    git_in(&root, &["switch", "-q", "-c", "target", &first_parent]);
+
+    app.git_refresh();
+    assert!(show_all_log(&mut app));
+    app.change_log_query(|q| {
+        q.branch_scope = BranchScope::All;
+        q.paths = vec!["merged.txt".to_owned()];
+    });
+    paint(&mut app);
+    let view = app.log_view().unwrap();
+    let commit = view
+        .commits
+        .iter()
+        .find(|c| c.oid == merge_oid)
+        .expect("路径筛选应列出该合并提交");
+    assert!(
+        commit.parents.is_empty(),
+        "按路径筛选后列表上的父提交应被改写为空：{:?}",
+        commit.parents
+    );
+
+    app.open_context_menu(MenuTarget::LogCommit(merge_oid), (0.0, 0.0));
+    assert!(
+        menu_commands(&app).contains(&(MenuCommand::LogCherryPick, true)),
+        "合并提交应可单条拣选"
+    );
+    app.run_menu_command(MenuCommand::LogCherryPick);
+
+    assert_eq!(
+        git_stdout(&root, &["rev-parse", "--abbrev-ref", "HEAD"]),
+        "target"
+    );
+    assert_eq!(
+        git_stdout(&root, &["log", "-1", "--format=%s", "target"]),
+        "merge adds file"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("merged.txt")).unwrap(),
+        "merged\n"
+    );
+    assert_eq!(
+        app.log_view().unwrap().query.paths,
+        ["merged.txt"],
+        "成功后应保留路径筛选"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// 换到另一个同样检出 main 的仓库后，先前准备结果、确认事件和直接执行入口都不能再改动旧仓库。
+#[test]
+fn single_cherry_pick_ignores_late_results_after_switching_repositories() {
+    use crate::app::git::log::LogConfirmed;
+
+    let Some((mut app, root_a)) = git_app("git-log-cherry-switch-a", false) else {
+        return;
+    };
+    git_in(&root_a, &["switch", "-q", "-c", "side"]);
+    std::fs::write(root_a.join("pick-a.txt"), "pick a\n").unwrap();
+    git_in(&root_a, &["add", "pick-a.txt"]);
+    git_in(&root_a, &["commit", "-q", "-m", "pick into a"]);
+    let oid_a = git_stdout(&root_a, &["rev-parse", "HEAD"]);
+    git_in(&root_a, &["switch", "-q", "main"]);
+    let head_a = git_stdout(&root_a, &["rev-parse", "HEAD"]);
+    assert_eq!(
+        git_stdout(&root_a, &["rev-parse", "--abbrev-ref", "HEAD"]),
+        "main"
+    );
+
+    let dir_b = search_folder("git-log-cherry-switch-b");
+    assert!(build_repo(&dir_b), "应能建立第二个测试仓库");
+    let root_b = std::fs::canonicalize(&dir_b).unwrap_or(dir_b);
+    let head_b = git_stdout(&root_b, &["rev-parse", "HEAD"]);
+    assert_eq!(
+        git_stdout(&root_b, &["rev-parse", "--abbrev-ref", "HEAD"]),
+        "main"
+    );
+
+    // 已切到 B：迟到的 A 准备结果、确认事件和直接执行都不得写入 A，也不改 B。
+    app.git_set_root(Some(root_b.clone()));
+    app.git_refresh();
+    app.notices.clear();
+    app.request_log_cherry_pick(root_a.clone(), oid_a.clone());
+    assert_eq!(git_stdout(&root_a, &["rev-parse", "HEAD"]), head_a);
+    assert_eq!(git_stdout(&root_b, &["rev-parse", "HEAD"]), head_b);
+
+    let op = LogConfirmed::CherryPick {
+        root: root_a.clone(),
+        oid: oid_a,
+        branch: "main".to_owned(),
+        head: head_a.clone(),
+        merge: false,
+    };
+    app.handle_event(UserEvent::GitLogConfirmed(root_a.clone(), op.clone()));
+    assert_eq!(git_stdout(&root_a, &["rev-parse", "HEAD"]), head_a);
+    assert_eq!(git_stdout(&root_b, &["rev-parse", "HEAD"]), head_b);
+
+    app.run_log_confirmed(op);
+    assert_eq!(git_stdout(&root_a, &["rev-parse", "HEAD"]), head_a);
+    assert_eq!(git_stdout(&root_b, &["rev-parse", "HEAD"]), head_b);
+    let _ = std::fs::remove_dir_all(&root_b);
+    let _ = std::fs::remove_dir_all(&root_a);
+}
+
+/// linked worktree 自己 Git 目录中的 sequencer 状态用于拒绝该工作树的新拣选，且不误伤其他工作树。
+#[test]
+fn single_cherry_pick_rejects_linked_worktree_sequencer_without_pick_head() {
+    let Some((mut app, root)) = git_app("git-log-cherry-sequencer", false) else {
+        return;
+    };
+    git_in(&root, &["switch", "-q", "-c", "side"]);
+    std::fs::write(root.join("seq-pick.txt"), "pick\n").unwrap();
+    git_in(&root, &["add", "seq-pick.txt"]);
+    git_in(&root, &["commit", "-q", "-m", "side pick"]);
+    let oid = git_stdout(&root, &["rev-parse", "HEAD"]);
+    git_in(&root, &["switch", "-q", "main"]);
+    let main_before = git_stdout(&root, &["rev-parse", "HEAD"]);
+
+    let linked = root.with_file_name("git-log-cherry-sequencer-linked");
+    let _ = std::fs::remove_dir_all(&linked);
+    git_in(
+        &root,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "linked-branch",
+            linked.to_str().unwrap(),
+            "HEAD",
+        ],
+    );
+    let linked = std::fs::canonicalize(&linked).unwrap_or(linked);
+    let linked_before = git_stdout(&linked, &["rev-parse", "HEAD"]);
+    let gitdir = PathBuf::from(git_stdout(&linked, &["rev-parse", "--absolute-git-dir"]));
+    let sequencer = gitdir.join("sequencer");
+    std::fs::create_dir_all(&sequencer).unwrap();
+    std::fs::write(sequencer.join("todo"), format!("pick {oid}\n")).unwrap();
+    assert!(!gitdir.join("CHERRY_PICK_HEAD").exists());
+    assert!(!gitdir.join("REVERT_HEAD").exists());
+
+    app.git_set_root(Some(linked.clone()));
+    app.git_refresh();
+    app.notices.clear();
+    app.request_log_cherry_pick(linked.clone(), oid.clone());
+    let said = app.notices.text().map(str::to_owned).unwrap_or_default();
+    let busy_hint = winc_i18n::t!(
+        "git-log-cherry-pick-operation",
+        operation = winc_editor::git::Operation::CherryPick.label()
+    );
+    assert!(
+        said.contains(busy_hint.as_str()),
+        "linked worktree 的 sequencer 应拒绝拣选：{said}"
+    );
+    assert_eq!(git_stdout(&linked, &["rev-parse", "HEAD"]), linked_before);
+    assert_eq!(git_stdout(&root, &["rev-parse", "HEAD"]), main_before);
+
+    // 同一仓库的主工作树没有 sequencer：仍可正常拣选，linked worktree 也不受影响。
+    app.git_set_root(Some(root.clone()));
+    app.git_refresh();
+    app.notices.clear();
+    app.request_log_cherry_pick(root.clone(), oid);
+    let main_after = git_stdout(&root, &["rev-parse", "HEAD"]);
+    assert_ne!(main_after, main_before);
+    assert_eq!(
+        git_stdout(&root, &["log", "-1", "--format=%s", "main"]),
+        "side pick"
+    );
+    assert_eq!(git_stdout(&linked, &["rev-parse", "HEAD"]), linked_before);
+    assert!(sequencer.is_dir());
+    let _ = std::fs::remove_dir_all(&linked);
+    let _ = std::fs::remove_dir_all(&root);
+}

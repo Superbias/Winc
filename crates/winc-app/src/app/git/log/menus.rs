@@ -6,6 +6,7 @@ use winc_i18n::t;
 
 use super::*;
 use crate::app::NoticeKind;
+use crate::app::git::branch::Then;
 use crate::app::input::context_menu::CommitActions;
 
 /// 返回引用 `reference` 的标签名；不是标签时返回 `None`。
@@ -14,6 +15,40 @@ pub(in crate::app) fn tag_name(reference: &Ref) -> Option<&str> {
         Ref::Tag(name) => Some(name),
         _ => None,
     }
+}
+
+/// 读取并核验仓库 `root` 当前检出的本地分支和 `HEAD`，`expected` 是确认时捕获的分支与提交号。
+///
+/// 正在合并、变基、拣选或还原，或者工作树处于分离 `HEAD`、读不出分支和 `HEAD` 时拒绝；给出
+/// 期望值时还要求两者仍与确认时相同。只检查 `HEAD` 和操作标记，不把未跟踪或未暂存的改动当作
+/// 阻碍，由 `git cherry-pick` 自己判断哪些改动会被覆盖。
+fn verify_pick_checkout(
+    git: &Git,
+    root: &Path,
+    expected: Option<(&str, &str)>,
+) -> Result<(String, String), String> {
+    let cancel = Cancel::default();
+    let state = git
+        .checkout_state(root, &cancel)
+        .map_err(|error| t!("git-log-cherry-pick-check-failed", error = error))?;
+    if let Some(operation) = state.operation {
+        return Err(t!(
+            "git-log-cherry-pick-operation",
+            operation = operation.label()
+        ));
+    }
+    let Some(head) = state.head else {
+        return Err(t!("git-log-cherry-pick-unverifiable").to_owned());
+    };
+    let Some(branch) = state.branch else {
+        return Err(t!("git-log-cherry-pick-detached").to_owned());
+    };
+    if let Some((expected_branch, expected_head)) = expected
+        && (branch != expected_branch || head != expected_head)
+    {
+        return Err(t!("git-log-cherry-pick-moved").to_owned());
+    }
+    Ok((branch, head))
 }
 
 impl App {
@@ -204,6 +239,15 @@ impl App {
         actions.enabled && same && contiguous && on_head
     }
 
+    /// 日志里提交 `oid` 能否单条拣选：没有别的 Git 操作在进行，且它不在当前分支上。
+    ///
+    /// 分支筛选可能隐藏 `HEAD`，判断不出是否在当前分支时允许操作，由后台读取实际检出的分支和
+    /// `HEAD` 后再确认；工具栏和右键菜单共用这一判断。
+    pub(crate) fn log_single_pickable(&self, oid: &str) -> bool {
+        let actions = self.log_commit_actions(oid, true);
+        actions.enabled && actions.on_head != Some(true)
+    }
+
     /// 选中的提交 `oids` 能否一起拣选到当前分支：没有别的 Git 操作在进行，日志与提交视图是同一个
     /// 仓库，都不在当前分支上，也都不是合并提交（合并提交要指定按哪个父提交算，须单个拣选）。
     pub(in crate::app) fn log_commits_pickable(&self, oids: &[String]) -> bool {
@@ -252,6 +296,28 @@ impl App {
         }
         let view = self.log_view()?;
         view.commits.get(view.commit_row(oid)?).cloned()
+    }
+
+    /// 在后台读取仓库 `root` 当前检出的本地分支、`HEAD` 和提交 `oid` 是否为真正的合并提交，
+    /// 读好后弹出确认框（没有窗口时直接执行）。
+    pub(in crate::app) fn request_log_cherry_pick(&mut self, root: PathBuf, oid: String) {
+        let sender = self.git.log.results.0.clone();
+        self.spawn_git(UserEvent::GitLog, move |tool| {
+            let cancel = Cancel::default();
+            let result = tool.map_err(|e| unusable(&e)).and_then(|git| {
+                let (branch, head) = verify_pick_checkout(&git, &root, None)?;
+                // 按路径筛选的日志里列表上的父提交是改写过的：向 Git 查真正的第二父提交。
+                let merge = git
+                    .resolve_revision(&root, &format!("{oid}^2"), &cancel)
+                    .is_ok();
+                Ok(CherryPickTarget {
+                    branch,
+                    head,
+                    merge,
+                })
+            });
+            let _ = sender.send(Loaded::CherryPick { root, oid, result });
+        });
     }
 
     /// 当前分支名；分离的 `HEAD` 时是「HEAD」。
@@ -349,7 +415,17 @@ impl App {
         }
         let oid = oid.to_owned();
         let tag = short(&oid).to_owned();
-        // 合并提交拣选、撤销时按第一个父提交算（`-m 1`）。
+        // 提交所属的仓库：多仓库日志里取提交自己记录的来源，不跟随 UI 当前仓库。
+        let pick_root = if in_log {
+            commit
+                .repository
+                .as_deref()
+                .cloned()
+                .or_else(|| self.log_view().and_then(|v| v.root.clone()))
+        } else {
+            self.git.root.clone()
+        };
+        // 合并提交拣选、撤销时按第一个父提交算（`-m 1`）；单条拣选在后台另查真正的父提交。
         let merge = commit.parents.len() > 1;
         match command {
             MenuCommand::LogCheckout => match local_branch(&commit) {
@@ -381,7 +457,9 @@ impl App {
                 }
             }
             MenuCommand::LogCherryPick => {
-                self.confirm_log(LogConfirmed::CherryPick { oid, merge });
+                if let Some(root) = pick_root {
+                    self.request_log_cherry_pick(root, oid);
+                }
             }
             MenuCommand::LogRevert => self.git_operate(
                 t!("git-op-revert", commit = tag.as_str()),
@@ -470,18 +548,27 @@ impl App {
                 t!("git-log-detach-confirm-detail").to_owned(),
                 t!("git-log-detach-confirm-button"),
             ),
-            LogConfirmed::CherryPick { oid, .. } => (
-                t!(
-                    "git-log-cherry-pick-confirm",
-                    commit = short(oid),
-                    branch = branch.as_str()
-                ),
-                t!(
+            LogConfirmed::CherryPick {
+                oid, branch, merge, ..
+            } => {
+                let mut detail = t!(
                     "git-log-cherry-pick-confirm-detail",
                     branch = branch.as_str()
-                ),
-                t!("git-log-cherry-pick-confirm-button"),
-            ),
+                );
+                if *merge {
+                    detail.push('\n');
+                    detail.push_str(&t!("git-log-cherry-pick-merge-detail"));
+                }
+                (
+                    t!(
+                        "git-log-cherry-pick-confirm",
+                        commit = short(oid),
+                        branch = branch.as_str()
+                    ),
+                    detail,
+                    t!("git-log-cherry-pick-confirm-button"),
+                )
+            }
             LogConfirmed::CheckoutTag(name) => (
                 t!("git-tag-checkout-confirm", name = name.as_str()),
                 t!("git-log-detach-confirm-detail").to_owned(),
@@ -525,7 +612,11 @@ impl App {
             }
         };
         if self.window.handle.is_some() {
-            let Some(root) = self.git.root.clone() else {
+            let root = match &op {
+                LogConfirmed::CherryPick { root, .. } => Some(root.clone()),
+                _ => self.git.root.clone(),
+            };
+            let Some(root) = root else {
                 return;
             };
             self.show_confirm(&message, &detail, action, move |ok| {
@@ -558,17 +649,31 @@ impl App {
                     },
                 );
             }
-            LogConfirmed::CherryPick { oid, merge } => {
+            LogConfirmed::CherryPick {
+                root,
+                oid,
+                branch,
+                head,
+                merge,
+            } => {
+                // 直接执行入口同样要求当前仓库就是确认时捕获的目标仓库。
+                if self.git.root.as_deref() != Some(root.as_path()) {
+                    return;
+                }
                 let tag = short(&oid).to_owned();
-                self.git_operate(
+                self.git_operate_in(
+                    root,
                     t!("git-op-cherry-pick", commit = tag.as_str()),
                     move |git, root| {
+                        // 写入前核验目标仓库仍检出同一个分支、HEAD 未移动，且没有进行中的操作。
+                        verify_pick_checkout(git, root, Some((branch.as_str(), head.as_str())))?;
                         let mut args = vec!["cherry-pick"];
                         if merge {
                             args.extend(["-m", "1"]);
                         }
                         args.extend(["--end-of-options", &oid]);
                         git.operate(root, &args)
+                            .map(|summary| (summary, Then::Nothing))
                     },
                 );
             }

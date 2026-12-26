@@ -504,6 +504,17 @@ pub struct Status {
     pub nested: Vec<PathBuf>,
 }
 
+/// 仓库当前检出的状态：所在本地分支、`HEAD` 提交号与进行中的操作。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CheckoutState {
+    /// 当前检出的本地分支名；分离 `HEAD` 或读不出时为 `None`。
+    pub branch: Option<String>,
+    /// `HEAD` 指向的完整提交号；还没有提交或读不出时为 `None`。
+    pub head: Option<String>,
+    /// 正在进行的合并、变基、拣选或还原（包括工作树自己的 `sequencer` 目录仍在的情形）。
+    pub operation: Option<Operation>,
+}
+
 /// 停下来等用户处理冲突的操作。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Operation {
@@ -577,6 +588,30 @@ fn rebase_progress(git_dir: &Path) -> Option<(u32, u32)> {
     layouts.into_iter().find_map(|(dir, at, total)| {
         let dir = git_dir.join(dir);
         Some((number(dir.join(at))?, number(dir.join(total))?))
+    })
+}
+
+/// 工作树自己的 `sequencer` 目录对应的操作。
+///
+/// 多提交拣选、还原在解完冲突并手动提交后可能已经没有 `CHERRY_PICK_HEAD` 或 `REVERT_HEAD`，
+/// 但 `sequencer` 目录仍在；只看传入的 Git 目录，不会波及同一仓库的其他工作树。
+fn sequencer_operation(git_dir: &Path) -> Option<Operation> {
+    let dir = git_dir.join("sequencer");
+    if !winc_backend::fs::is_dir(&dir) {
+        return None;
+    }
+    let todo = winc_backend::fs::read_to_string(dir.join("todo")).ok();
+    let command = todo
+        .as_deref()
+        .and_then(|text| {
+            text.lines()
+                .map(str::trim)
+                .find(|line| !line.is_empty() && !line.starts_with('#'))
+        })
+        .and_then(|line| line.split_whitespace().next());
+    Some(match command {
+        Some("revert") => Operation::Revert,
+        _ => Operation::CherryPick,
     })
 }
 
@@ -769,6 +804,41 @@ impl Git {
             .map(|e| e.path.clone())
             .collect();
         Ok(status)
+    }
+
+    /// 只读取仓库 `root` 当前检出的本地分支、`HEAD` 提交号和进行中的操作，不扫描工作区。
+    ///
+    /// # Errors
+    ///
+    /// 本机没有可用的 `git` 时返回原因。
+    pub fn checkout_state(&self, root: &Path, cancel: &Cancel) -> Result<CheckoutState, String> {
+        if !self.reaches(root) {
+            return Err(Unavailable::NotInstalled.to_string());
+        }
+        let operation = git_dir(root)
+            .as_deref()
+            .and_then(|dir| Operation::detect(dir).or_else(|| sequencer_operation(dir)));
+        let branch = {
+            let mut command = self.command(root);
+            command.args(["symbolic-ref", "--quiet", "--short", "HEAD"]);
+            self.run(&mut command, STATUS_TIMEOUT, cancel)
+                .ok()
+                .map(|out| String::from_utf8_lossy(&out).trim().to_owned())
+                .filter(|name| !name.is_empty())
+        };
+        let head = {
+            let mut command = self.command(root);
+            command.args(["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]);
+            self.run(&mut command, STATUS_TIMEOUT, cancel)
+                .ok()
+                .map(|out| String::from_utf8_lossy(&out).trim().to_owned())
+                .filter(|oid| is_commit_hash(oid))
+        };
+        Ok(CheckoutState {
+            branch,
+            head,
+            operation,
+        })
     }
 
     /// 处理完冲突以后继续 `operation`（例如 `git rebase --continue`）。

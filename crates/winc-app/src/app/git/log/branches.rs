@@ -159,7 +159,7 @@ impl App {
         if !self.log_active() {
             return None;
         }
-        let (LogTarget::BranchRow(i) | LogTarget::StarBranch(i)) =
+        let (LogTarget::BranchRow(i) | LogTarget::StarBranch(i) | LogTarget::CheckBranch(i)) =
             crate::layout::hit(&self.hits.log, x, y)?
         else {
             return None;
@@ -274,6 +274,38 @@ impl App {
                     });
                 }
             }
+        }
+        self.request_redraw();
+    }
+
+    /// 勾选或取消勾选分支面板第 `i` 行的分支：直接改日志的分支筛选（多选时同时看几个分支）。
+    ///
+    /// 行历史只能指定一个起点，勾选换成那一个分支；取消后回到默认的 `HEAD`。未明确选中任何分支
+    /// 时所有框都不勾，勾选第一个进入单分支范围，取消最后一个恢复全部分支的查询语义。
+    pub(super) fn toggle_log_branch_check(&mut self, i: usize) {
+        let Some(row) = self.log_branch_rows().get(i).cloned() else {
+            return;
+        };
+        if !matches!(row, BranchRow::Branch { .. }) {
+            return;
+        }
+        let Some(name) = self.log_reference(&row) else {
+            return;
+        };
+        if self.log_line_history() {
+            let chosen = (self.log_branch_filter() != Some(name.as_str()))
+                .then_some(name)
+                .into_iter()
+                .collect();
+            self.change_log_query(|q| {
+                q.branch_scope = BranchScope::All;
+                q.branches = chosen;
+            });
+        } else {
+            self.change_log_query(|q| {
+                q.branch_scope = BranchScope::All;
+                select::toggle_value(&mut q.branches, &name);
+            });
         }
         self.request_redraw();
     }

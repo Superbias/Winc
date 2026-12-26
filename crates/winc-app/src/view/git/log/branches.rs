@@ -85,8 +85,9 @@ pub(super) fn draw_branches(
         // 折叠行及其上方的行位置不变，动画期间也能立即再次点击。
         let stable = fold.is_none_or(|f| i <= f.parent);
         let over = |target| stable && idle && app.pointer.hover == Hover::Log(target);
+        let check_hovered = over(LogTarget::CheckBranch(i));
         let star_hovered = over(LogTarget::StarBranch(i));
-        let hovered = star_hovered || over(target);
+        let hovered = check_hovered || star_hovered || over(target);
         let chosen = is_selected(i);
         let (starable, starred) = match row {
             BranchRow::Branch { index, .. } => (
@@ -102,6 +103,7 @@ pub(super) fn draw_branches(
             lane: &lane,
             row: band,
             hovered,
+            checked: chosen,
             starable,
             starred,
             star_hovered,
@@ -118,8 +120,11 @@ pub(super) fn draw_branches(
             long.push(i);
         }
         if stable {
-            // 星标按钮排在整行之前；长分支名伸出面板时，星标后于 `spill` 入队（下文倒序插到队首）
-            // 以确保星标始终先于 `spill` 命中。
+            // 勾选框排在最前，和分支行的双击签出分开命中；星标按钮排在整行之前；长分支名伸出
+            // 面板时，星标后于 `spill` 入队（下文倒序插到队首）以确保星标始终先于 `spill` 命中。
+            if let Some(button) = out.check {
+                hits.push((button.intersect(area), LogTarget::CheckBranch(i)));
+            }
             if let Some(spill) = out.spill.filter(|_| hovered) {
                 spills.push((spill, target));
                 if let Some(button) = out.star {
@@ -153,12 +158,17 @@ pub(super) fn draw_branches(
 /// 分支行收藏星标按钮的宽度（逻辑像素）：与行高相称的方形图标按钮。
 const STAR_W: f32 = 22.0;
 
+/// 分支行左侧勾选框的宽度（逻辑像素）。
+const CHECK_W: f32 = 18.0;
+
 /// 分支面板里一行的位置和状态。
 struct BranchLine<'a> {
     lane: &'a Lane<'a>,
     /// 行的范围（底色铺满它）。
     row: Rect,
     hovered: bool,
+    /// 该分支是否已明确勾选在日志的分支筛选里。
+    checked: bool,
     /// 该行是否支持收藏（仅分支行）。
     starable: bool,
     /// 该分支是否已收藏。
@@ -174,11 +184,12 @@ struct BranchLine<'a> {
     turned: Option<f32>,
 }
 
-/// 一行画完的结果：名字伸出面板的那一段，名字展开后是否仍写不下，以及左侧星标按钮的范围。
+/// 一行画完的结果：名字伸出面板的那一段，名字展开后是否仍写不下，以及左侧勾选框和星标按钮的范围。
 struct BranchOut {
     spill: Option<Rect>,
     cut: bool,
     star: Option<Rect>,
+    check: Option<Rect>,
 }
 
 /// 画分支面板的一行 `row`。
@@ -219,6 +230,7 @@ fn draw_branch_row(
             spill: None,
             cut: false,
             star: None,
+            check: None,
         }
     };
     match row {
@@ -274,7 +286,8 @@ fn draw_branch_row(
             );
             out
         }
-        // 当前分支打勾，其余分支前面是淡色的分支记号（远程分支用远程的记号）。
+        // 当前分支打勾，其余分支前面是淡色的分支记号（远程分支用远程的记号）；名称左侧固定一列
+        // 勾选框，用来同时筛选多个分支。
         BranchRow::Branch {
             index,
             depth,
@@ -290,22 +303,33 @@ fn draw_branch_row(
                 .map(|b| track::counts(u32::from(b.ahead), u32::from(b.behind)))
                 .unwrap_or_default();
             let out = draw_ref_name(app, frame, line, (key, false, text), icon, &counts);
+            let check_rect = Rect::new(x, band.y + 2.0, CHECK_W, band.h - 4.0);
+            icons::checkbox(
+                frame,
+                (check_rect.x + CHECK_W / 2.0, cy),
+                line.checked.then_some(true),
+                p.accent,
+                p.text_dim.alpha(0.55),
+                p.text_on_accent,
+                line.clip,
+            );
             let at = (icon + icons::FOLDER_WIDTH / 2.0, cy);
             let show_star = line.starable && (line.starred || line.hovered);
             let current = branch.is_some_and(|b| b.current);
-            // 非当前分支：星标原地替换分支图标，避免双图标堆砌；当前分支保留对勾，星标置于最左列。
-            if current {
-                icons::check(frame, at, 9.0, p.accent, line.clip);
-            } else if !show_star && let Some(b) = branch {
-                let mark = match b.remote {
-                    true => icons::RefMark::Remote,
-                    false => icons::RefMark::Branch,
-                };
-                icons::ref_icon(frame, mark, at, p.text_dim, line.clip);
+            // 星标原地替换分支图标（当前分支替换对勾），避免双图标堆砌。
+            if !show_star {
+                if current {
+                    icons::check(frame, at, 9.0, p.accent, line.clip);
+                } else if let Some(b) = branch {
+                    let mark = match b.remote {
+                        true => icons::RefMark::Remote,
+                        false => icons::RefMark::Branch,
+                    };
+                    icons::ref_icon(frame, mark, at, p.text_dim, line.clip);
+                }
             }
             let star = show_star.then(|| {
-                let cx = if current { arrow_x(x, 0) } else { at.0 };
-                let sx = (cx - STAR_W / 2.0).max(band.x + 2.0);
+                let sx = (at.0 - STAR_W / 2.0).max(band.x + 2.0);
                 let button = Rect::new(sx, band.y + 2.0, STAR_W, band.h - 4.0);
                 // 不再在行底色之上叠画第二层灰色底框，悬停时以琥珀色高亮星标本身。
                 let ink = if line.starred || line.star_hovered {
@@ -322,7 +346,11 @@ fn draw_branch_row(
                 );
                 button
             });
-            BranchOut { star, ..out }
+            BranchOut {
+                star,
+                check: Some(check_rect),
+                ..out
+            }
         }
         BranchRow::Tag(index) => {
             let icon = x + 22.0;
@@ -337,6 +365,7 @@ fn draw_branch_row(
             spill: None,
             cut: false,
             star: None,
+            check: None,
         },
     }
 }
@@ -392,5 +421,6 @@ fn draw_ref_name(
         spill,
         cut: laid.cut,
         star: None,
+        check: None,
     }
 }

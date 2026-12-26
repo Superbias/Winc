@@ -273,6 +273,7 @@ impl Hover {
                         | git::log::LogTarget::Line(..)
                         | git::log::LogTarget::BranchRow(_)
                         | git::log::LogTarget::StarBranch(_)
+                        | git::log::LogTarget::CheckBranch(_)
                 )
                 | Hover::Blame(_)
                 | Hover::InlineBlame(_)
